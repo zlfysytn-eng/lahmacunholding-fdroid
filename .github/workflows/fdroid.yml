@@ -1,0 +1,167 @@
+name: Build and publish F-Droid repository
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fdroid-pages
+  cancel-in-progress: true
+
+jobs:
+  build-repository:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install fdroidserver
+        run: python -m pip install fdroidserver PyYAML
+
+      - name: Download APKs from published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p repo
+          mapfile -t release_tags < <(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[] | select(.draft == false) | .tag_name'
+          )
+
+          for tag in "${release_tags[@]}"; do
+            apk_count="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '[.assets[].name | select(endswith(".apk"))] | length')"
+            if [[ "$apk_count" == "0" ]]; then
+              continue
+            fi
+
+            download_dir="$(mktemp -d)"
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern '*.apk' --dir "$download_dir"
+            safe_tag="$(printf '%s' "$tag" | sed 's/[^A-Za-z0-9._-]/_/g')"
+            while IFS= read -r -d '' apk; do
+              cp "$apk" "repo/${safe_tag}-$(basename "$apk")"
+            done < <(find "$download_dir" -maxdepth 1 -type f -name '*.apk' -print0)
+          done
+
+          if ! compgen -G 'repo/*.apk' >/dev/null; then
+            echo "::error::No APK assets were found in published releases."
+            exit 1
+          fi
+
+      - name: Generate unsigned F-Droid indexes
+        run: |
+          mkdir -p metadata
+          fdroid update --create-metadata --rename-apks --nosign
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-fdroid-repo
+          path: repo/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-and-publish:
+    needs: build-repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install fdroidserver
+        run: python -m pip install fdroidserver PyYAML
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-fdroid-repo
+          path: repo/
+
+      - name: Configure index signing
+        env:
+          FDROID_KEYSTORE_BASE64: ${{ secrets.FDROID_KEYSTORE_BASE64 }}
+          FDROID_KEYSTORE_PASSWORD: ${{ secrets.FDROID_KEYSTORE_PASSWORD }}
+          FDROID_KEY_PASSWORD: ${{ secrets.FDROID_KEY_PASSWORD }}
+          FDROID_KEY_ALIAS: ${{ secrets.FDROID_KEY_ALIAS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$FDROID_KEYSTORE_BASE64" ||
+                -z "$FDROID_KEYSTORE_PASSWORD" ||
+                -z "$FDROID_KEY_PASSWORD" ||
+                -z "$FDROID_KEY_ALIAS" ]]; then
+            echo "::error::Set all required FDROID_* GitHub Actions secrets before running this workflow."
+            exit 1
+          fi
+
+          printf '%s' "$FDROID_KEYSTORE_BASE64" | base64 --decode > keystore.p12
+          chmod 600 keystore.p12
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import yaml
+
+          config_path = Path("config.yml")
+          config = yaml.safe_load(config_path.read_text()) or {}
+          config.update({
+              "keystore": str(Path("keystore.p12").resolve()),
+              "keystorepass": os.environ["FDROID_KEYSTORE_PASSWORD"],
+              "keypass": os.environ["FDROID_KEY_PASSWORD"],
+              "repo_keyalias": os.environ["FDROID_KEY_ALIAS"],
+          })
+          config_path.write_text(yaml.safe_dump(config, sort_keys=False))
+          PY
+
+      - name: Sign repository indexes
+        run: |
+          set -euo pipefail
+          fdroid signindex
+          test -s repo/index-v1.jar
+          test -s repo/index-v2.json
+
+      - uses: actions/configure-pages@v5
+
+      - name: Prepare Pages content
+        run: |
+          set -euo pipefail
+          mkdir -p pages
+          cp -a repo pages/repo
+          cat > pages/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+            <head><meta charset="utf-8"><title>LahmacunHolding F-Droid repository</title></head>
+            <body>
+              <h1>LahmacunHolding</h1>
+              <p>F-Droid repository. Add this URL in your F-Droid-compatible client:</p>
+              <p><a href="https://zlfysytn-eng.github.io/lahmacunholding-fdroid/repo">
+                https://zlfysytn-eng.github.io/lahmacunholding-fdroid/repo
+              </a></p>
+            </body>
+          </html>
+          HTML
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages/
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
